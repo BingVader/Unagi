@@ -4,6 +4,7 @@
   "description": "Achieve total workflow awareness: track active sprints, checklists, reminders, scratchpad notes, and focus timer directly in your sidebar.",
   "version": "2.3.0",
   "publisher": "BingVader",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/BingVader/Unagi.git"
