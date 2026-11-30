@@ -4,6 +4,7 @@ import type { CompanionAlert } from './DesktopCompanion';
 import { CharacterDef, DEFAULT_CHARACTER, LineKey, SCENARIOS, fillLine, getCharacter, loadCharacters, mergeLines, pickLine } from './characters';
 import { deleteCustomCharacter } from './CharacterStudio';
 import { QuoteService, formatQuote } from './Quotes';
+import { sendPushNotification } from './Notifications';
 
 /** A character as the webview needs it: asset paths already turned into webview URIs. */
 export interface WebviewCharacter {
@@ -17,12 +18,30 @@ export interface WebviewCharacter {
   lines: CharacterDef['lines'];
 }
 
+export type TaskNotifyMode = 'at' | 'before5' | 'before10' | 'before15' | 'before30' | 'both10';
+
 export interface SprintTask {
   id: string;
   text: string;
   priority: 'high' | 'medium' | 'low';
   status: 'todo' | 'inprogress' | 'done';
   createdAt: number;
+  /** Optional scheduled local date in "YYYY-MM-DD" format (for weekly/multi-day sprints). */
+  dueDate?: string;
+  /** Optional scheduled local time in 24h "HH:MM" format. */
+  dueTime?: string;
+  /** When to notify: at scheduled time (pending), X minutes before (coming up), or both. */
+  notifyMode?: TaskNotifyMode;
+  /** Optional duration in minutes for non-daily tasks (starts countdown when set to inprogress). */
+  durationMinutes?: number;
+  /** Epoch ms when an in-progress task's duration timer ends. */
+  timerEndsAt?: number;
+  /** True once the duration timer completion notification has been sent. */
+  timerNotified?: boolean;
+  /** Host-owned local date (YYYY-MM-DD) when the "coming up" notification was last sent. */
+  notifiedComingDate?: string;
+  /** Host-owned local date (YYYY-MM-DD) when the "pending / at time" notification was last sent. */
+  notifiedPendingDate?: string;
 }
 
 export type SprintType = 'personal' | 'work';
@@ -52,10 +71,19 @@ export interface TimerState {
   round: number;
 }
 
+export interface NoteItem {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+}
+
 export interface DeskState {
   sprints: SprintData[];
   activeSprintId: string;
   notes: string;
+  notesList: NoteItem[];
+  activeNoteId: string;
   timer: TimerState;
 }
 
@@ -94,6 +122,33 @@ export interface CompanionPanelData {
 
 /** Per-character dialogue the user has rewritten: { characterId: { scenarioKey: [lines] } }. */
 type DialogueOverrides = Record<string, Partial<Record<LineKey, string[]>>>;
+
+const VALID_NOTIFY_MODES: ReadonlySet<TaskNotifyMode> = new Set([
+  'at', 'before5', 'before10', 'before15', 'before30', 'both10'
+]);
+
+const DUE_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const DUE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseDueMinutes(dueTime?: string): number | null {
+  if (!dueTime) return null;
+  const m = DUE_TIME_RE.exec(dueTime);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+function formatTime12(dueTime: string): string {
+  const m = DUE_TIME_RE.exec(dueTime);
+  if (!m) return dueTime;
+  const h24 = Number(m[1]);
+  const h12 = h24 % 12 || 12;
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  return `${h12}:${m[2]} ${ampm}`;
+}
+
+function formatDateDMY(isoDate: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : isoDate;
+}
 
 const localDate = (d: Date = new Date()): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -178,6 +233,15 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
       ],
       activeSprintId: 'work-1',
       notes: `# UNAGI: Total Awareness ⚡🍣\n\n"Unagi is a state of total awareness. Only by achieving true Unagi can you be prepared for any danger that may befall you."\n\n## Quick Sprint Notes:\n- [ ] Check API rate limits before deploy\n- [ ] Verify database connection pool sizing\n\n\`\`\`ts\n// Unagi flow\nconst state = "Total Awareness";\n\`\`\`\n`,
+      notesList: [
+        {
+          id: 'note-1',
+          title: 'Scratchpad',
+          content: `# UNAGI: Total Awareness ⚡🍣\n\n"Unagi is a state of total awareness. Only by achieving true Unagi can you be prepared for any danger that may befall you."\n\n## Quick Sprint Notes:\n- [ ] Check API rate limits before deploy\n- [ ] Verify database connection pool sizing\n\n\`\`\`ts\n// Unagi flow\nconst state = "Total Awareness";\n\`\`\`\n`,
+          updatedAt: Date.now()
+        }
+      ],
+      activeNoteId: 'note-1',
       timer: {
         isRunning: false,
         timeLeft: 25 * 60,
@@ -206,6 +270,18 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
     const sNotes = this._globalState.get<string>('unagi.notes') || this._globalState.get<string>('sprintdesk.notes');
     if (typeof sNotes === 'string') this._state.notes = sNotes;
 
+    const sNotesList = this._globalState.get<NoteItem[]>('unagi.notesList');
+    if (Array.isArray(sNotesList) && sNotesList.length) {
+      this._state.notesList = this._sanitizeNotes(sNotesList, this._state.notesList);
+      const activeNote = this._globalState.get<string>('unagi.activeNoteId');
+      this._state.activeNoteId = activeNote && this._state.notesList.some(n => n.id === activeNote)
+        ? activeNote
+        : this._state.notesList[0].id;
+    } else if (typeof sNotes === 'string') {
+      this._state.notesList = [{ id: 'note-1', title: 'Scratchpad', content: sNotes, updatedAt: Date.now() }];
+      this._state.activeNoteId = 'note-1';
+    }
+
     const sTimer = this._globalState.get<TimerState>('unagi.timer') || this._globalState.get<TimerState>('sprintdesk.timer');
     if (sTimer) this._state.timer = sTimer;
 
@@ -217,7 +293,29 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
     await this._globalState.update('unagi.sprints', this._state.sprints);
     await this._globalState.update('unagi.activeSprint', this._state.activeSprintId);
     await this._globalState.update('unagi.notes', this._state.notes);
+    await this._globalState.update('unagi.notesList', this._state.notesList);
+    await this._globalState.update('unagi.activeNoteId', this._state.activeNoteId);
     await this._globalState.update('unagi.timer', this._state.timer);
+  }
+
+  private _sanitizeNotes(raw: unknown, existing: NoteItem[]): NoteItem[] {
+    if (!Array.isArray(raw)) return existing;
+    const out: NoteItem[] = [];
+    for (const item of raw.slice(0, 50)) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 40) : `note-${Date.now()}-${out.length}`;
+      if (out.some(n => n.id === id)) continue;
+      const title = typeof r.title === 'string' && r.title.trim() ? r.title.trim().slice(0, 60) : 'Untitled';
+      const content = typeof r.content === 'string' ? r.content : '';
+      out.push({
+        id,
+        title,
+        content,
+        updatedAt: Number(r.updatedAt) || Date.now()
+      });
+    }
+    return out.length ? out : existing;
   }
 
   /**
@@ -237,13 +335,42 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
       const repeat: SprintRepeat = r.repeat === 'daily' ? 'daily' : 'none';
       const tasks: SprintTask[] = (Array.isArray(r.tasks) ? r.tasks : []).slice(0, 500)
         .filter((t: any) => t && typeof t === 'object')
-        .map((t: any, i: number): SprintTask => ({
-          id: str(t.id, 40, `t${Date.now()}${i}`),
-          text: str(t.text, 300, '(untitled)'),
-          priority: (['high', 'medium', 'low'].includes(t.priority) ? t.priority : 'medium') as SprintTask['priority'],
-          status: (['todo', 'inprogress', 'done'].includes(t.status) ? t.status : 'todo') as SprintTask['status'],
-          createdAt: Number(t.createdAt) || Date.now()
-        }));
+        .map((t: any, i: number): SprintTask => {
+          const taskId = str(t.id, 40, `t${Date.now()}${i}`);
+          const oldTask = old?.tasks.find(ot => ot.id === taskId);
+          const dueDate = typeof t.dueDate === 'string' && DUE_DATE_RE.test(t.dueDate.trim())
+            ? t.dueDate.trim()
+            : undefined;
+          const dueTime = typeof t.dueTime === 'string' && DUE_TIME_RE.test(t.dueTime.trim())
+            ? t.dueTime.trim()
+            : undefined;
+          const hasSchedule = Boolean(dueDate || dueTime);
+          const notifyMode: TaskNotifyMode | undefined = hasSchedule
+            ? (VALID_NOTIFY_MODES.has(t.notifyMode) ? t.notifyMode : 'at')
+            : undefined;
+          const scheduleUnchanged = oldTask && oldTask.dueDate === dueDate && oldTask.dueTime === dueTime && oldTask.notifyMode === notifyMode;
+          const rawDur = Number(t.durationMinutes);
+          const durationMinutes = isFinite(rawDur) && rawDur > 0 ? Math.min(999 * 60, Math.round(rawDur)) : undefined;
+          const status = (['todo', 'inprogress', 'done'].includes(t.status) ? t.status : 'todo') as SprintTask['status'];
+          const rawEnds = Number(t.timerEndsAt);
+          const timerEndsAt = status === 'inprogress' && durationMinutes && isFinite(rawEnds) && rawEnds > 0 ? rawEnds : undefined;
+          const timerNotified = Boolean(timerEndsAt && oldTask && oldTask.timerEndsAt === timerEndsAt && oldTask.timerNotified);
+          return {
+            id: taskId,
+            text: str(t.text, 300, '(untitled)'),
+            priority: (['high', 'medium', 'low'].includes(t.priority) ? t.priority : 'medium') as SprintTask['priority'],
+            status,
+            createdAt: Number(t.createdAt) || Date.now(),
+            ...(dueDate ? { dueDate } : {}),
+            ...(dueTime ? { dueTime } : {}),
+            ...(notifyMode ? { notifyMode } : {}),
+            ...(durationMinutes ? { durationMinutes } : {}),
+            ...(timerEndsAt ? { timerEndsAt } : {}),
+            ...(timerNotified ? { timerNotified: true } : {}),
+            ...(scheduleUnchanged && oldTask.notifiedComingDate ? { notifiedComingDate: oldTask.notifiedComingDate } : {}),
+            ...(scheduleUnchanged && oldTask.notifiedPendingDate ? { notifiedPendingDate: oldTask.notifiedPendingDate } : {})
+          };
+        });
       const lastReset = repeat === 'daily' ? (old?.lastReset ?? today) : undefined;
       out.push({
         id,
@@ -274,7 +401,11 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
       if (sp.lastReset) {
         const wasComplete = sp.tasks.length > 0 && sp.tasks.every(t => t.status === 'done');
         sp.streak = wasComplete ? (sp.streak ?? 0) + 1 : 0;
-        sp.tasks.forEach(t => { t.status = 'todo'; });
+        sp.tasks.forEach(t => {
+          t.status = 'todo';
+          t.notifiedComingDate = undefined;
+          t.notifiedPendingDate = undefined;
+        });
       }
       sp.lastReset = today;
       sp.startDate = today;
@@ -309,7 +440,10 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
       // 2. Daily sprints start over when the date changes
       if (isoDay() !== this._today) this._rolloverDaily(true);
 
-      // 3. Periodic task reminder check (every configured interval)
+      // 3. Scheduled per-task time notifications (works even if companion is off)
+      this._checkScheduledTasks();
+
+      // 4. Periodic task reminder check (every configured interval)
       const config = vscode.workspace.getConfiguration('unagi');
       const reminderMins = config.get<number>('reminderIntervalMinutes', 30);
       const enableReminders = config.get<boolean>('enableTaskReminders', true);
@@ -432,12 +566,8 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
     );
     if (pendingHighTasks.length > 0) {
       const n = pendingHighTasks.length;
-      const msg = `⚡ UNAGI Reminder: You have ${n} high-priority task${n > 1 ? 's' : ''} pending!`;
-      vscode.window.showInformationMessage(msg, 'Open UNAGI').then(selection => {
-        if (selection === 'Open UNAGI') {
-          this.focus();
-        }
-      });
+      const msg = `You have ${n} high-priority task${n > 1 ? 's' : ''} pending!`;
+      sendPushNotification('⚡ UNAGI Reminder', msg, { onOpen: () => this.focus() });
       this.postMessage({ type: 'taskReminder', pendingCount: n });
       this._say(this._line('reminder', { n }), { mood: 'alert', sticky: true, goto: 'reminder', tab: 'sprint' });
     }
@@ -453,6 +583,132 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
         break;
       }
     }
+  }
+
+  /**
+   * Check tasks that have an optional scheduled `dueTime` and send push notifications
+   * ("coming up" before dueTime and/or "pending" at dueTime), even when the companion is off.
+   */
+  private _checkScheduledTasks(): void {
+    const now = new Date();
+    const today = localDate(now);
+    const nowMins = now.getHours() * 60 + now.getMinutes();
+    let changed = false;
+
+    const leadMap: Record<TaskNotifyMode, { before: number | null; atTime: boolean }> = {
+      at: { before: null, atTime: true },
+      before5: { before: 5, atTime: false },
+      before10: { before: 10, atTime: false },
+      before15: { before: 15, atTime: false },
+      before30: { before: 30, atTime: false },
+      both10: { before: 10, atTime: true }
+    };
+
+    for (const sp of this._state.sprints) {
+      for (const t of sp.tasks) {
+        if (t.status === 'done') continue;
+
+        // Duration-based timer for in-progress tasks
+        if (t.status === 'inprogress' && t.timerEndsAt && !t.timerNotified) {
+          if (Date.now() >= t.timerEndsAt) {
+            t.timerNotified = true;
+            changed = true;
+            this._notifyTaskDurationDone(sp, t);
+          }
+        }
+
+        if (!t.dueTime && !t.dueDate) continue;
+        if (t.dueDate && today < t.dueDate) continue;
+
+        const mode: TaskNotifyMode = t.notifyMode && VALID_NOTIFY_MODES.has(t.notifyMode) ? t.notifyMode : 'at';
+        const rule = leadMap[mode];
+
+        if (t.dueDate && today > t.dueDate) {
+          if (rule.atTime && (!t.notifiedPendingDate || t.notifiedPendingDate < t.dueDate)) {
+            t.notifiedPendingDate = today;
+            changed = true;
+            this._notifyScheduledTask(sp, t, 'pending', 0);
+          }
+          continue;
+        }
+
+        const dueMins = parseDueMinutes(t.dueTime) ?? (9 * 60);
+
+        if (rule.before !== null && t.notifiedComingDate !== today) {
+          const triggerMins = dueMins - rule.before;
+          if (nowMins >= triggerMins && nowMins < dueMins) {
+            t.notifiedComingDate = today;
+            changed = true;
+            this._notifyScheduledTask(sp, t, 'coming', dueMins - nowMins);
+          }
+        }
+
+        if (rule.atTime && t.notifiedPendingDate !== today) {
+          const created = new Date(t.createdAt);
+          const createdToday = localDate(created) === today;
+          const createdMins = created.getHours() * 60 + created.getMinutes();
+          const allowCreatedToday = !createdToday || (t.dueDate && t.dueDate === today && !t.dueTime) || createdMins <= dueMins;
+          if (nowMins >= dueMins && allowCreatedToday) {
+            t.notifiedPendingDate = today;
+            changed = true;
+            this._notifyScheduledTask(sp, t, 'pending', 0);
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      void this._persistData();
+      this._broadcastSync();
+    }
+  }
+
+  private _notifyTaskDurationDone(sp: SprintData, task: SprintTask): void {
+    const mins = task.durationMinutes ?? 0;
+    const durLabel = mins >= 60 && mins % 60 === 0
+      ? `${mins / 60} hr${mins === 60 ? '' : 's'}`
+      : `${mins} min${mins === 1 ? '' : 's'}`;
+    const body = `"${task.text}" (${durLabel}) timer finished!`;
+
+    sendPushNotification('⏱️ UNAGI: Task Timer Done', body, {
+      onOpen: () => this.focus(),
+      onMarkDone: () => this._markTaskDoneById(sp.id, task.id)
+    });
+
+    this.postMessage({ type: 'taskReminder', pendingCount: 1 });
+    this._say(body, { mood: 'alert', sticky: true, goto: 'reminder', tab: 'sprint' });
+  }
+
+  private _notifyScheduledTask(sp: SprintData, task: SprintTask, kind: 'coming' | 'pending', minsLeft: number): void {
+    const parts: string[] = [];
+    if (task.dueDate) parts.push(formatDateDMY(task.dueDate));
+    if (task.dueTime) parts.push(formatTime12(task.dueTime));
+    const whenLabel = parts.join(' ') || 'scheduled';
+    const title = kind === 'coming' ? '⏰ UNAGI: Task Coming Up' : '🔔 UNAGI: Task Pending';
+    const body = kind === 'coming'
+      ? `"${task.text}" is coming up in ${minsLeft}m (${whenLabel})`
+      : `"${task.text}" is pending (${whenLabel})`;
+
+    sendPushNotification(title, body, {
+      onOpen: () => this.focus(),
+      onMarkDone: () => this._markTaskDoneById(sp.id, task.id)
+    });
+
+    this.postMessage({ type: 'taskReminder', pendingCount: 1 });
+    this._say(body, { mood: 'alert', sticky: true, goto: 'reminder', tab: 'sprint' });
+  }
+
+  private _markTaskDoneById(sprintId: string, taskId: string): void {
+    const sp = this._state.sprints.find(s => s.id === sprintId);
+    const task = sp?.tasks.find(t => t.id === taskId);
+    if (!task || task.status === 'done') return;
+
+    const prev = JSON.parse(JSON.stringify(this._state.sprints)) as SprintData[];
+    task.status = 'done';
+    this._announceTaskChanges(prev, this._state.sprints);
+    void this._persistData();
+    this._broadcastSync();
+    this._updateStatusBar();
   }
 
   /** Announce what changed between two versions of the sprints. */
@@ -515,14 +771,101 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
     this._updateStatusBar();
   }
 
-  public addQuickTask(text: string, priority: 'high' | 'medium' | 'low' = 'medium'): void {
+  public isActiveSprintDaily(): boolean {
+    return this._activeSprint.repeat === 'daily';
+  }
+
+  public addQuickTask(
+    text: string,
+    priority: 'high' | 'medium' | 'low' = 'medium',
+    dueTime?: string,
+    notifyMode?: TaskNotifyMode,
+    dueDate?: string,
+    durationMinutes?: number
+  ): void {
     const prev = JSON.parse(JSON.stringify(this._state.sprints)) as SprintData[];
     const target = this._activeSprint;
-    target.tasks.push({ id: String(Date.now()), text, priority, status: 'todo', createdAt: Date.now() });
+    const validDate = target.repeat !== 'daily' && dueDate && DUE_DATE_RE.test(dueDate) ? dueDate : undefined;
+    const validTime = dueTime && DUE_TIME_RE.test(dueTime) ? dueTime : undefined;
+    const validMode: TaskNotifyMode | undefined = (validTime || validDate)
+      ? (notifyMode && VALID_NOTIFY_MODES.has(notifyMode) ? notifyMode : 'at')
+      : undefined;
+    const validDur = target.repeat !== 'daily' && durationMinutes && isFinite(durationMinutes) && durationMinutes > 0
+      ? Math.min(999 * 60, Math.round(durationMinutes))
+      : undefined;
+    target.tasks.push({
+      id: String(Date.now()),
+      text,
+      priority,
+      status: 'todo',
+      createdAt: Date.now(),
+      ...(validDate ? { dueDate: validDate } : {}),
+      ...(validTime ? { dueTime: validTime } : {}),
+      ...(validMode ? { notifyMode: validMode } : {}),
+      ...(validDur ? { durationMinutes: validDur } : {})
+    });
     this._announceTaskChanges(prev, this._state.sprints);
     this._persistData();
     this._broadcastSync();
     this._updateStatusBar();
+  }
+
+  private async _openNoteFromFile(): Promise<void> {
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri;
+    const uris = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      defaultUri: workspaceRoot,
+      openLabel: 'Open Note',
+      filters: {
+        'Markdown & Text': ['md', 'txt', 'markdown', 'log'],
+        'All Files': ['*']
+      }
+    });
+    if (!uris || !uris.length) return;
+
+    const uri = uris[0];
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    const content = Buffer.from(bytes).toString('utf8');
+    const rawName = uri.path.split('/').pop() || 'Imported Note';
+    const title = rawName.replace(/\.[^.]+$/, '').slice(0, 60) || 'Imported Note';
+
+    const note: NoteItem = {
+      id: `note-${Date.now()}`,
+      title,
+      content,
+      updatedAt: Date.now()
+    };
+    this._state.notesList = [...this._state.notesList.slice(-49), note];
+    this._state.activeNoteId = note.id;
+    this._state.notes = content;
+    await this._persistData();
+    this._broadcastSync();
+  }
+
+  private async _saveNoteToFile(title: string, content: string): Promise<void> {
+    const safeName = title.replace(/[<>:"/\\|?*]+/g, '-').trim() || 'unagi-note';
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri;
+    const defaultUri = workspaceRoot
+      ? vscode.Uri.joinPath(workspaceRoot, `${safeName}.md`)
+      : vscode.Uri.file(`${safeName}.md`);
+
+    const uri = await vscode.window.showSaveDialog({
+      defaultUri,
+      saveLabel: 'Save Note',
+      filters: {
+        Markdown: ['md'],
+        'Text Files': ['txt'],
+        'All Files': ['*']
+      }
+    });
+    if (!uri) return;
+
+    await vscode.workspace.fs.writeFile(uri, Buffer.from(content, 'utf8'));
+    const action = await vscode.window.showInformationMessage(`UNAGI: Saved "${title}"`, 'Open File');
+    if (action === 'Open File') {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(doc);
+    }
   }
 
   private _updateStatusBar(): void {
@@ -841,8 +1184,36 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
         case 'updateNotes':
           if (typeof message.notes === 'string') {
             this._state.notes = message.notes;
+            const active = this._state.notesList.find(n => n.id === this._state.activeNoteId);
+            if (active) {
+              active.content = message.notes;
+              active.updatedAt = Date.now();
+            }
             await this._persistData();
           }
+          break;
+
+        case 'updateNotesList':
+          if (Array.isArray(message.notesList)) {
+            const next = this._sanitizeNotes(message.notesList, this._state.notesList);
+            this._state.notesList = next;
+            this._state.activeNoteId = next.some(n => n.id === message.activeNoteId) ? message.activeNoteId : next[0].id;
+            const active = next.find(n => n.id === this._state.activeNoteId) ?? next[0];
+            this._state.notes = active.content;
+            await this._persistData();
+            this._broadcastSync();
+          }
+          break;
+
+        case 'saveNoteToFile':
+          await this._saveNoteToFile(
+            typeof message.title === 'string' ? message.title : 'unagi-note',
+            typeof message.content === 'string' ? message.content : ''
+          );
+          break;
+
+        case 'openNoteFromFile':
+          await this._openNoteFromFile();
           break;
 
         case 'toggleTimer':
@@ -953,6 +1324,65 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
     <main id="tabPanels">
       <!-- 1. SPRINTS & TASKS PANEL -->
       <section id="sprintPanel" class="tab-panel active">
+        <!-- Task Reminder Alert Banner (Shown if High-priority pending) -->
+        <div id="reminderBanner" class="reminder-banner hidden">
+          <span class="reminder-icon">⚠️</span>
+          <span id="reminderText" class="reminder-text">2 high-priority tasks pending in this sprint</span>
+        </div>
+
+        <!-- Task Filter Chips -->
+        <div class="filter-bar">
+          <button class="filter-chip active" data-filter="all">All (<span id="filterAllCount">0</span>)</button>
+          <button class="filter-chip" data-filter="pending">Pending (<span id="filterPendingCount">0</span>)</button>
+          <button class="filter-chip" data-filter="done">Completed (<span id="filterDoneCount">0</span>)</button>
+        </div>
+
+        <!-- Tasks List -->
+        <ul id="tasksList" class="tasks-list">
+          <!-- Dynamically populated sprint tasks -->
+        </ul>
+
+        <!-- Add Task Trigger + Collapsible Card -->
+        <div id="addTaskTriggerRow" class="add-task-trigger-row">
+          <button type="button" id="showAddTaskBtn" class="btn primary small">+ Add Task</button>
+        </div>
+
+        <div id="addTaskCard" class="card add-task-card hidden">
+          <div class="input-row">
+            <input type="text" id="taskInput" placeholder="Add sprint task (Press Enter)..." />
+            <select id="taskPrioritySelect" class="priority-select" title="Task Priority">
+              <option value="high">🔴 High</option>
+              <option value="medium" selected>🟡 Medium</option>
+              <option value="low">🟢 Low</option>
+            </select>
+            <button id="addTaskBtn" class="btn primary small">+ Add</button>
+            <button type="button" id="cancelAddTaskBtn" class="btn secondary small">Cancel</button>
+          </div>
+          <div id="taskScheduleRow" class="input-row task-schedule-row">
+            <label id="taskScheduleLabel" class="schedule-label" for="taskTimeInput" title="Optional reminder time">⏰</label>
+            <input type="date" id="taskDateInput" class="time-input hidden" title="Optional scheduled date" />
+            <input type="time" id="taskTimeInput" class="time-input" title="Optional notification time" />
+            <select id="taskNotifySelect" class="priority-select" title="Notification timing" disabled>
+              <option value="at">At time (Pending)</option>
+              <option value="before5">5m before (Coming up)</option>
+              <option value="before10">10m before (Coming up)</option>
+              <option value="before15">15m before (Coming up)</option>
+              <option value="before30">30m before (Coming up)</option>
+              <option value="both10">10m before + At time</option>
+            </select>
+            <button type="button" id="clearTaskTimeBtn" class="btn-icon hidden" title="Clear scheduled time">✕</button>
+          </div>
+          <div id="taskDurationRow" class="input-row task-schedule-row hidden">
+            <label class="schedule-label" for="taskDurationInput" title="Optional timer duration (starts when set In Progress)">⏱️</label>
+            <input type="number" id="taskDurationInput" class="time-input duration-input" min="1" max="999" placeholder="Timer (optional)" />
+            <select id="taskDurationUnit" class="priority-select" title="Duration unit">
+              <option value="min" selected>mins</option>
+              <option value="hr">hrs</option>
+            </select>
+            <button type="button" id="clearTaskDurationBtn" class="btn-icon hidden" title="Clear duration">✕</button>
+          </div>
+        </div>
+
         <!-- Sprint switcher: one tab per sprint (personal / work, one-off / daily) -->
         <div class="sprint-switcher">
           <div id="sprintTabs" class="sprint-tabs" role="tablist" aria-label="Sprints"></div>
@@ -997,41 +1427,17 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
             <span id="sprintPercentText" class="progress-label">0% Complete (0/0)</span>
           </div>
         </div>
-
-        <!-- Task Reminder Alert Banner (Shown if High-priority pending) -->
-        <div id="reminderBanner" class="reminder-banner hidden">
-          <span class="reminder-icon">⚠️</span>
-          <span id="reminderText" class="reminder-text">2 high-priority tasks pending in this sprint</span>
-        </div>
-
-        <!-- Add Task Input Row -->
-        <div class="card add-task-card">
-          <div class="input-row">
-            <input type="text" id="taskInput" placeholder="Add sprint task (Press Enter)..." />
-            <select id="taskPrioritySelect" class="priority-select" title="Task Priority">
-              <option value="high">🔴 High</option>
-              <option value="medium" selected>🟡 Medium</option>
-              <option value="low">🟢 Low</option>
-            </select>
-            <button id="addTaskBtn" class="btn primary small">+ Add</button>
-          </div>
-        </div>
-
-        <!-- Task Filter Chips -->
-        <div class="filter-bar">
-          <button class="filter-chip active" data-filter="all">All (<span id="filterAllCount">0</span>)</button>
-          <button class="filter-chip" data-filter="pending">Pending (<span id="filterPendingCount">0</span>)</button>
-          <button class="filter-chip" data-filter="done">Completed (<span id="filterDoneCount">0</span>)</button>
-        </div>
-
-        <!-- Tasks List -->
-        <ul id="tasksList" class="tasks-list">
-          <!-- Dynamically populated sprint tasks -->
-        </ul>
       </section>
 
       <!-- 2. NOTES & SCRATCHPAD PANEL -->
       <section id="notesPanel" class="tab-panel">
+        <div class="sprint-switcher notes-switcher">
+          <div id="noteTabs" class="sprint-tabs" role="tablist" aria-label="Notes"></div>
+          <button type="button" id="newNoteBtn" class="btn secondary small" title="Create a new note">＋ Note</button>
+          <button type="button" id="renameNoteBtn" class="btn-icon" title="Rename current note">✎</button>
+          <button type="button" id="deleteNoteBtn" class="btn-icon" title="Delete current note (click twice)">🗑</button>
+        </div>
+
         <div class="card notes-card">
           <div class="notes-toolbar">
             <div class="format-buttons">
@@ -1042,7 +1448,9 @@ export class CompanionViewProvider implements vscode.WebviewViewProvider {
             </div>
             <div class="notes-actions">
               <button id="copyNotesBtn" class="btn secondary small" title="Copy Notes to Clipboard">📋 Copy</button>
-              <button id="clearNotesBtn" class="btn secondary small" title="Clear Scratchpad">✕ Clear</button>
+              <button id="openNoteBtn" class="btn secondary small" title="Open Note from File">📂 Open</button>
+              <button id="saveNoteBtn" class="btn secondary small" title="Save Note to File">💾 Save</button>
+              <button id="clearNotesBtn" class="btn secondary small" title="Clear Note (click twice to confirm)">✕ Clear</button>
             </div>
           </div>
           

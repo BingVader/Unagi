@@ -52,7 +52,7 @@
         {
           "type": "webview",
           "id": "unagi.view",
-          "name": "UNAGI: Total Awareness",
+          "name": "Total Awareness",
           "visibility": "visible"
         }
       ]

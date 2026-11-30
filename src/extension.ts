@@ -116,8 +116,56 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     const priority = priorityPick ? priorityPick.value : 'medium';
-    provider.addQuickTask(taskText.trim(), priority);
-    vscode.window.showInformationMessage(`UNAGI: Sprint Task added: "${taskText.trim()}"`);
+
+    if (provider.isActiveSprintDaily()) {
+      const timeInput = await vscode.window.showInputBox({
+        prompt: 'Optional reminder time (24h HH:MM, e.g. 14:30) — leave empty to skip',
+        placeHolder: 'HH:MM (optional)',
+        validateInput: val => (!val || /^([01]\d|2[0-3]):([0-5]\d)$/.test(val.trim())) ? undefined : 'Enter time as HH:MM (e.g. 09:30 or 14:30)'
+      });
+      if (timeInput === undefined) return;
+
+      const dueTime = timeInput.trim() || undefined;
+      let notifyMode: 'at' | 'before5' | 'before10' | 'before15' | 'before30' | 'both10' | undefined;
+      if (dueTime) {
+        const modePick = await vscode.window.showQuickPick(
+          [
+            { label: '🔔 At scheduled time (Pending)', value: 'at' as const },
+            { label: '⏰ 5 minutes before (Coming up)', value: 'before5' as const },
+            { label: '⏰ 10 minutes before (Coming up)', value: 'before10' as const },
+            { label: '⏰ 15 minutes before (Coming up)', value: 'before15' as const },
+            { label: '⏰ 30 minutes before (Coming up)', value: 'before30' as const },
+            { label: '⏰🔔 Both (10m before + At time)', value: 'both10' as const }
+          ],
+          { placeHolder: 'When should UNAGI notify you?' }
+        );
+        notifyMode = modePick ? modePick.value : 'at';
+      }
+
+      provider.addQuickTask(taskText.trim(), priority, dueTime, notifyMode);
+      vscode.window.showInformationMessage(`UNAGI: Sprint Task added: "${taskText.trim()}"${dueTime ? ` (⏰ ${dueTime})` : ''}`);
+      return;
+    }
+
+    const durInput = await vscode.window.showInputBox({
+      prompt: 'Optional timer duration (e.g. 30m, 45, 1.5h) — starts when set In Progress',
+      placeHolder: 'e.g. 25m or 1h (optional)',
+      validateInput: val => {
+        if (!val || !val.trim()) return undefined;
+        return /^\d+(\.\d+)?\s*(m|min|mins|h|hr|hrs)?$/i.test(val.trim()) ? undefined : 'Enter duration like 25m, 45, or 1.5h';
+      }
+    });
+    if (durInput === undefined) return;
+
+    let durationMinutes: number | undefined;
+    const rawDur = durInput.trim().toLowerCase();
+    if (rawDur) {
+      const num = parseFloat(rawDur);
+      durationMinutes = /h/.test(rawDur) ? Math.round(num * 60) : Math.round(num);
+    }
+
+    provider.addQuickTask(taskText.trim(), priority, undefined, undefined, undefined, durationMinutes);
+    vscode.window.showInformationMessage(`UNAGI: Sprint Task added: "${taskText.trim()}"${durationMinutes ? ` (⏱️ ${durationMinutes}m)` : ''}`);
   };
 
   registerCmd('unagi.addTask', handleAddTask);

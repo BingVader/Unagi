@@ -35,8 +35,21 @@
   const sprintPercentText = document.getElementById('sprintPercentText');
   const reminderBanner = document.getElementById('reminderBanner');
   const reminderText = document.getElementById('reminderText');
+  const addTaskTriggerRow = document.getElementById('addTaskTriggerRow');
+  const showAddTaskBtn = document.getElementById('showAddTaskBtn');
+  const addTaskCard = document.getElementById('addTaskCard');
+  const cancelAddTaskBtn = document.getElementById('cancelAddTaskBtn');
   const taskInput = document.getElementById('taskInput');
   const taskPrioritySelect = document.getElementById('taskPrioritySelect');
+  const taskDateInput = document.getElementById('taskDateInput');
+  const taskTimeInput = document.getElementById('taskTimeInput');
+  const taskNotifySelect = document.getElementById('taskNotifySelect');
+  const clearTaskTimeBtn = document.getElementById('clearTaskTimeBtn');
+  const taskScheduleRow = document.getElementById('taskScheduleRow');
+  const taskDurationRow = document.getElementById('taskDurationRow');
+  const taskDurationInput = document.getElementById('taskDurationInput');
+  const taskDurationUnit = document.getElementById('taskDurationUnit');
+  const clearTaskDurationBtn = document.getElementById('clearTaskDurationBtn');
   const addTaskBtn = document.getElementById('addTaskBtn');
   const filterChips = document.querySelectorAll('.filter-chip');
   const filterAllCount = document.getElementById('filterAllCount');
@@ -45,10 +58,16 @@
   const tasksList = document.getElementById('tasksList');
 
   // DOM Elements - Notes
+  const noteTabs = document.getElementById('noteTabs');
+  const newNoteBtn = document.getElementById('newNoteBtn');
+  const renameNoteBtn = document.getElementById('renameNoteBtn');
+  const deleteNoteBtn = document.getElementById('deleteNoteBtn');
   const notesArea = document.getElementById('notesArea');
   const notesCount = document.getElementById('notesCount');
   const notesStatus = document.getElementById('notesStatus');
   const copyNotesBtn = document.getElementById('copyNotesBtn');
+  const openNoteBtn = document.getElementById('openNoteBtn');
+  const saveNoteBtn = document.getElementById('saveNoteBtn');
   const clearNotesBtn = document.getElementById('clearNotesBtn');
   const fmtBtns = document.querySelectorAll('.fmt-btn');
 
@@ -79,6 +98,8 @@
     }],
     activeSprintId: 'work-1',
     notes: '',
+    notesList: [{ id: 'note-1', title: 'Scratchpad', content: '', updatedAt: Date.now() }],
+    activeNoteId: 'note-1',
     timer: {
       isRunning: false,
       timeLeft: 25 * 60,
@@ -202,6 +223,7 @@
     renderSprintTabs();
     const sp = activeSprint();
     if (!sp) return;
+    syncDateFieldForSprint();
     if (!renaming && sprintTitle) sprintTitle.textContent = sp.name;
     if (sprintBadge) {
       sprintBadge.textContent = `${TYPE_META[sp.type].icon} ${TYPE_META[sp.type].label}`;
@@ -261,6 +283,51 @@
         return;
       }
 
+      let editingTaskId = null;
+
+      function formatTaskTime(hhmm) {
+        if (!hhmm || !hhmm.includes(':')) return hhmm || '';
+        const [hStr, mStr] = hhmm.split(':');
+        const h24 = Number(hStr);
+        const h12 = h24 % 12 || 12;
+        return `${h12}:${mStr} ${h24 >= 12 ? 'PM' : 'AM'}`;
+      }
+
+      function formatDateDMY(isoDate) {
+        if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || '';
+        const [y, m, d] = isoDate.split('-');
+        return `${d}-${m}-${y}`;
+      }
+
+      function formatDuration(mins) {
+        if (!mins || mins <= 0) return '';
+        if (mins >= 60 && mins % 60 === 0) {
+          const hrs = mins / 60;
+          return `${hrs} hr${hrs === 1 ? '' : 's'}`;
+        }
+        return `${mins} min${mins === 1 ? '' : 's'}`;
+      }
+
+      function formatCountdown(endsAt) {
+        const diffSec = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+        if (diffSec <= 0) return "🔔 Time's up!";
+        const hrs = Math.floor(diffSec / 3600);
+        const mins = Math.floor((diffSec % 3600) / 60);
+        const secs = diffSec % 60;
+        const mm = String(mins).padStart(2, '0');
+        const ss = String(secs).padStart(2, '0');
+        return hrs > 0 ? `⏳ ${hrs}:${mm}:${ss} left` : `⏳ ${mm}:${ss} left`;
+      }
+
+      const NOTIFY_SHORT = {
+        at: 'Pending',
+        before5: '5m before',
+        before10: '10m before',
+        before15: '15m before',
+        before30: '30m before',
+        both10: '10m + at time'
+      };
+
       filteredTasks.forEach(task => {
         const li = document.createElement('li');
         li.className = `task-item ${task.status}`;
@@ -276,10 +343,66 @@
         check.className = 'task-check';
         check.textContent = task.status === 'done' ? '☑' : (task.status === 'inprogress' ? '⏳' : '☐');
 
-        // Task text
+        // Task text + optional time badge
+        const body = document.createElement('div');
+        body.className = 'task-body';
+
         const txt = document.createElement('span');
         txt.className = 'task-text';
         txt.textContent = task.text;
+        body.appendChild(txt);
+
+        if (task.durationMinutes && sp.repeat !== 'daily') {
+          const badge = document.createElement('span');
+          badge.className = 'task-time-badge' + (task.status === 'inprogress' ? ' running' : '');
+          if (task.status === 'inprogress' && task.timerEndsAt) {
+            badge.dataset.endsAt = String(task.timerEndsAt);
+            badge.textContent = formatCountdown(task.timerEndsAt);
+          } else {
+            badge.textContent = `⏱️ ${formatDuration(task.durationMinutes)}`;
+          }
+          body.appendChild(badge);
+        } else if (task.dueTime || task.dueDate) {
+          const badge = document.createElement('span');
+          badge.className = 'task-time-badge';
+          const parts = [];
+          if (task.dueDate && sp.repeat !== 'daily') parts.push(formatDateDMY(task.dueDate));
+          if (task.dueTime) parts.push(formatTaskTime(task.dueTime));
+          const modeTxt = NOTIFY_SHORT[task.notifyMode || 'at'] || 'Pending';
+          badge.textContent = `⏰ ${parts.join(' · ')} · ${modeTxt}`;
+          body.appendChild(badge);
+        }
+
+        // Start / In-Progress button for duration tasks
+        let startBtn = null;
+        if (task.durationMinutes && sp.repeat !== 'daily' && task.status !== 'done') {
+          startBtn = document.createElement('button');
+          startBtn.className = 'task-time-btn' + (task.status === 'inprogress' ? ' has-time' : '');
+          startBtn.textContent = task.status === 'inprogress' ? '↺' : '▶';
+          startBtn.title = task.status === 'inprogress' ? 'Restart timer' : 'Start timer (In Progress)';
+          startBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            task.status = 'inprogress';
+            task.timerEndsAt = Date.now() + task.durationMinutes * 60000;
+            task.timerNotified = false;
+            renderSprint();
+            commitSprints();
+          });
+        }
+
+        // Schedule / time edit button
+        const hasTimerOrSchedule = Boolean(task.durationMinutes || task.dueTime || task.dueDate);
+        const timeBtn = document.createElement('button');
+        timeBtn.className = 'task-time-btn' + (hasTimerOrSchedule ? ' has-time' : '');
+        timeBtn.textContent = sp.repeat === 'daily' ? '⏰' : '⏱️';
+        timeBtn.title = sp.repeat === 'daily'
+          ? (task.dueTime ? 'Edit reminder time' : 'Set reminder time')
+          : (task.durationMinutes ? 'Edit timer duration' : 'Set timer duration');
+        timeBtn.addEventListener('click', e => {
+          e.stopPropagation();
+          editingTaskId = editingTaskId === task.id ? null : task.id;
+          renderTaskScheduleEditor(li, task);
+        });
 
         // Delete button
         const delBtn = document.createElement('button');
@@ -295,18 +418,176 @@
 
         li.appendChild(dot);
         li.appendChild(check);
-        li.appendChild(txt);
+        li.appendChild(body);
+        if (startBtn) li.appendChild(startBtn);
+        li.appendChild(timeBtn);
         li.appendChild(delBtn);
 
-        // Click task row to toggle status
+        // Click task row to cycle/toggle status
         li.addEventListener('click', () => {
-          task.status = task.status === 'done' ? 'todo' : 'done';
+          if (task.durationMinutes && sp.repeat !== 'daily') {
+            if (task.status === 'todo') {
+              task.status = 'inprogress';
+              task.timerEndsAt = Date.now() + task.durationMinutes * 60000;
+              task.timerNotified = false;
+            } else if (task.status === 'inprogress') {
+              task.status = 'done';
+              delete task.timerEndsAt;
+              delete task.timerNotified;
+            } else {
+              task.status = 'todo';
+              delete task.timerEndsAt;
+              delete task.timerNotified;
+            }
+          } else {
+            task.status = task.status === 'done' ? 'todo' : 'done';
+          }
           renderSprint();
           commitSprints();
         });
 
         tasksList.appendChild(li);
       });
+
+      function renderTaskScheduleEditor(li, task) {
+        document.querySelectorAll('.task-schedule-editor').forEach(el => el.remove());
+        if (editingTaskId !== task.id) return;
+
+        const editor = document.createElement('div');
+        editor.className = 'task-schedule-editor';
+        editor.addEventListener('click', e => e.stopPropagation());
+
+        const isDaily = sp.repeat === 'daily';
+        if (!isDaily) {
+          const dNum = document.createElement('input');
+          dNum.type = 'number';
+          dNum.min = '1';
+          dNum.max = '999';
+          dNum.placeholder = 'Duration';
+          dNum.className = 'time-input duration-input';
+
+          const dUnit = document.createElement('select');
+          dUnit.className = 'priority-select';
+          [['min', 'mins'], ['hr', 'hrs']].forEach(([val, label]) => {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = label;
+            dUnit.appendChild(opt);
+          });
+
+          if (task.durationMinutes) {
+            if (task.durationMinutes >= 60 && task.durationMinutes % 60 === 0) {
+              dNum.value = String(task.durationMinutes / 60);
+              dUnit.value = 'hr';
+            } else {
+              dNum.value = String(task.durationMinutes);
+              dUnit.value = 'min';
+            }
+          }
+
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'btn primary small';
+          saveBtn.textContent = 'Save';
+          saveBtn.addEventListener('click', () => {
+            const num = Number(dNum.value);
+            if (isFinite(num) && num > 0) {
+              task.durationMinutes = dUnit.value === 'hr' ? Math.round(num * 60) : Math.round(num);
+              if (task.status === 'inprogress') {
+                task.timerEndsAt = Date.now() + task.durationMinutes * 60000;
+                task.timerNotified = false;
+              }
+            } else {
+              delete task.durationMinutes;
+              delete task.timerEndsAt;
+              delete task.timerNotified;
+            }
+            editingTaskId = null;
+            renderSprint();
+            commitSprints();
+          });
+
+          const clearBtn = document.createElement('button');
+          clearBtn.type = 'button';
+          clearBtn.className = 'btn small';
+          clearBtn.textContent = 'Clear';
+          clearBtn.addEventListener('click', () => {
+            delete task.durationMinutes;
+            delete task.timerEndsAt;
+            delete task.timerNotified;
+            editingTaskId = null;
+            renderSprint();
+            commitSprints();
+          });
+
+          editor.appendChild(dNum);
+          editor.appendChild(dUnit);
+          editor.appendChild(saveBtn);
+          editor.appendChild(clearBtn);
+          li.insertAdjacentElement('afterend', editor);
+          return;
+        }
+
+        const tInput = document.createElement('input');
+        tInput.type = 'time';
+        tInput.className = 'time-input';
+        tInput.value = task.dueTime || '';
+
+        const mSelect = document.createElement('select');
+        mSelect.className = 'priority-select';
+        [
+          ['at', 'At time (Pending)'],
+          ['before5', '5m before (Coming up)'],
+          ['before10', '10m before (Coming up)'],
+          ['before15', '15m before (Coming up)'],
+          ['before30', '30m before (Coming up)'],
+          ['both10', '10m before + At time']
+        ].forEach(([val, label]) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = label;
+          if ((task.notifyMode || 'at') === val) opt.selected = true;
+          mSelect.appendChild(opt);
+        });
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'btn primary small';
+        saveBtn.textContent = 'Save';
+        saveBtn.addEventListener('click', () => {
+          const chosenTime = tInput.value || undefined;
+          delete task.dueDate;
+          if (chosenTime) {
+            task.dueTime = chosenTime;
+            task.notifyMode = mSelect.value;
+          } else {
+            delete task.dueTime;
+            delete task.notifyMode;
+          }
+          editingTaskId = null;
+          renderSprint();
+          commitSprints();
+        });
+
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'btn small';
+        clearBtn.textContent = 'Clear';
+        clearBtn.addEventListener('click', () => {
+          delete task.dueDate;
+          delete task.dueTime;
+          delete task.notifyMode;
+          editingTaskId = null;
+          renderSprint();
+          commitSprints();
+        });
+
+        editor.appendChild(tInput);
+        editor.appendChild(mSelect);
+        editor.appendChild(saveBtn);
+        editor.appendChild(clearBtn);
+        li.insertAdjacentElement('afterend', editor);
+      }
     }
   }
 
@@ -320,6 +601,73 @@
     });
   });
 
+  function syncDateFieldForSprint() {
+    const sp = activeSprint();
+    const isDaily = Boolean(sp && sp.repeat === 'daily');
+    if (taskScheduleRow) taskScheduleRow.classList.toggle('hidden', !isDaily);
+    if (taskDurationRow) taskDurationRow.classList.toggle('hidden', isDaily);
+  }
+
+  function showAddTaskForm(show) {
+    if (addTaskCard) addTaskCard.classList.toggle('hidden', !show);
+    if (addTaskTriggerRow) addTaskTriggerRow.classList.toggle('hidden', show);
+    if (show) {
+      syncDateFieldForSprint();
+      syncScheduleControls();
+      if (taskInput) taskInput.focus();
+    }
+  }
+
+  function syncScheduleControls() {
+    if (taskTimeInput && taskNotifySelect && clearTaskTimeBtn) {
+      const hasTime = Boolean(taskTimeInput.value);
+      taskNotifySelect.disabled = !hasTime;
+      clearTaskTimeBtn.classList.toggle('hidden', !hasTime);
+    }
+    if (taskDurationInput && clearTaskDurationBtn) {
+      const hasDur = Boolean(taskDurationInput.value && Number(taskDurationInput.value) > 0);
+      clearTaskDurationBtn.classList.toggle('hidden', !hasDur);
+    }
+  }
+
+  if (showAddTaskBtn) {
+    showAddTaskBtn.addEventListener('click', () => showAddTaskForm(true));
+  }
+
+  if (cancelAddTaskBtn) {
+    cancelAddTaskBtn.addEventListener('click', () => {
+      if (taskInput) taskInput.value = '';
+      if (taskTimeInput) taskTimeInput.value = '';
+      if (taskDurationInput) taskDurationInput.value = '';
+      syncScheduleControls();
+      showAddTaskForm(false);
+    });
+  }
+
+  if (taskTimeInput) {
+    taskTimeInput.addEventListener('input', syncScheduleControls);
+    taskTimeInput.addEventListener('change', syncScheduleControls);
+  }
+
+  if (clearTaskTimeBtn) {
+    clearTaskTimeBtn.addEventListener('click', () => {
+      if (taskTimeInput) taskTimeInput.value = '';
+      syncScheduleControls();
+    });
+  }
+
+  if (taskDurationInput) {
+    taskDurationInput.addEventListener('input', syncScheduleControls);
+    taskDurationInput.addEventListener('change', syncScheduleControls);
+  }
+
+  if (clearTaskDurationBtn) {
+    clearTaskDurationBtn.addEventListener('click', () => {
+      if (taskDurationInput) taskDurationInput.value = '';
+      syncScheduleControls();
+    });
+  }
+
   // Add Task Handler
   function handleAddTask() {
     if (!taskInput) return;
@@ -329,19 +677,57 @@
     if (!sp) return;
 
     const priority = taskPrioritySelect ? taskPrioritySelect.value : 'medium';
+    const isDaily = sp.repeat === 'daily';
+    let extra = {};
+    if (isDaily) {
+      const dueTime = taskTimeInput && taskTimeInput.value ? taskTimeInput.value : undefined;
+      const notifyMode = dueTime && taskNotifySelect ? taskNotifySelect.value : undefined;
+      if (dueTime) extra = { dueTime, notifyMode };
+    } else if (taskDurationInput && taskDurationInput.value) {
+      const num = Number(taskDurationInput.value);
+      if (isFinite(num) && num > 0) {
+        const unit = taskDurationUnit ? taskDurationUnit.value : 'min';
+        const durationMinutes = unit === 'hr' ? Math.round(num * 60) : Math.round(num);
+        extra = { durationMinutes };
+      }
+    }
 
     sp.tasks.unshift({
       id: String(Date.now()),
       text,
       priority,
       status: 'todo',
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      ...extra
     });
 
     taskInput.value = '';
+    if (taskTimeInput) taskTimeInput.value = '';
+    if (taskDurationInput) taskDurationInput.value = '';
+    syncScheduleControls();
+    showAddTaskForm(false);
     renderSprint();
     commitSprints();
   }
+
+  // Live 1s countdown updater for in-progress duration tasks
+  setInterval(() => {
+    document.querySelectorAll('.task-time-badge[data-ends-at]').forEach(el => {
+      const endsAt = Number(el.getAttribute('data-ends-at'));
+      if (!endsAt) return;
+      const diffSec = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      if (diffSec <= 0) {
+        el.textContent = "🔔 Time's up!";
+      } else {
+        const hrs = Math.floor(diffSec / 3600);
+        const mins = Math.floor((diffSec % 3600) / 60);
+        const secs = diffSec % 60;
+        const mm = String(mins).padStart(2, '0');
+        const ss = String(secs).padStart(2, '0');
+        el.textContent = hrs > 0 ? `⏳ ${hrs}:${mm}:${ss} left` : `⏳ ${mm}:${ss} left`;
+      }
+    });
+  }, 1000);
 
   if (addTaskBtn) {
     addTaskBtn.addEventListener('click', handleAddTask);
@@ -351,6 +737,8 @@
     taskInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         handleAddTask();
+      } else if (e.key === 'Escape') {
+        showAddTaskForm(false);
       }
     });
   }
@@ -470,8 +858,75 @@
   }
 
   // =============================================================
-  // 4. SCRATCHPAD NOTES ENGINE
+  // 4. SCRATCHPAD NOTES ENGINE (Multiple Notes + Save + Clear)
   // =============================================================
+  let noteDeleteArmed = false;
+  let noteDeleteTimer = null;
+  let noteClearArmed = false;
+  let noteClearTimer = null;
+  let renamingNote = false;
+
+  function ensureNotesList() {
+    if (!Array.isArray(state.notesList) || !state.notesList.length) {
+      state.notesList = [{ id: 'note-1', title: 'Scratchpad', content: state.notes || '', updatedAt: Date.now() }];
+      state.activeNoteId = 'note-1';
+    }
+    return state.notesList;
+  }
+
+  function activeNote() {
+    const list = ensureNotesList();
+    return list.find(n => n.id === state.activeNoteId) || list[0];
+  }
+
+  function commitNotesList() {
+    vscode.postMessage({
+      command: 'updateNotesList',
+      notesList: ensureNotesList(),
+      activeNoteId: activeNote().id
+    });
+  }
+
+  function renderNotes() {
+    const list = ensureNotesList();
+    const current = activeNote();
+    state.activeNoteId = current.id;
+
+    if (noteTabs && !renamingNote) {
+      noteTabs.textContent = '';
+      list.forEach(n => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sprint-tab' + (n.id === current.id ? ' active' : '');
+        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-selected', n.id === current.id ? 'true' : 'false');
+        b.textContent = n.title;
+        b.addEventListener('click', () => {
+          if (n.id === state.activeNoteId) return;
+          noteDeleteArmed = false;
+          noteClearArmed = false;
+          if (clearNotesBtn) clearNotesBtn.textContent = '✕ Clear';
+          state.activeNoteId = n.id;
+          state.notes = n.content;
+          renderNotes();
+          commitNotesList();
+        });
+        noteTabs.appendChild(b);
+      });
+    }
+
+    if (deleteNoteBtn) {
+      deleteNoteBtn.disabled = list.length <= 1;
+      deleteNoteBtn.textContent = noteDeleteArmed ? 'Confirm?' : '🗑';
+      deleteNoteBtn.classList.toggle('armed', noteDeleteArmed);
+    }
+
+    if (notesArea && notesArea.value !== current.content) {
+      notesArea.value = current.content || '';
+      updateNotesCounts();
+    }
+  }
+
   function updateNotesCounts() {
     if (!notesArea || !notesCount) return;
     const text = notesArea.value;
@@ -486,10 +941,85 @@
       if (notesStatus) notesStatus.textContent = 'Saving...';
       clearTimeout(notesDebounceTimer);
       notesDebounceTimer = setTimeout(() => {
+        const current = activeNote();
+        current.content = notesArea.value;
+        current.updatedAt = Date.now();
         state.notes = notesArea.value;
         vscode.postMessage({ command: 'updateNotes', notes: state.notes });
         if (notesStatus) notesStatus.textContent = 'Saved';
       }, 300);
+    });
+  }
+
+  if (newNoteBtn) {
+    newNoteBtn.addEventListener('click', () => {
+      const list = ensureNotesList();
+      const newNote = {
+        id: 'note-' + Date.now(),
+        title: `Note ${list.length + 1}`,
+        content: '',
+        updatedAt: Date.now()
+      };
+      list.push(newNote);
+      state.activeNoteId = newNote.id;
+      state.notes = '';
+      renderNotes();
+      commitNotesList();
+      if (notesArea) notesArea.focus();
+    });
+  }
+
+  if (renameNoteBtn) {
+    renameNoteBtn.addEventListener('click', () => {
+      if (!noteTabs || renamingNote) return;
+      const current = activeNote();
+      const activeBtn = noteTabs.querySelector('.sprint-tab.active');
+      if (!activeBtn) return;
+      renamingNote = true;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'sprint-title-input';
+      input.maxLength = 60;
+      input.value = current.title;
+      const finish = (save) => {
+        if (!renamingNote) return;
+        renamingNote = false;
+        if (save && input.value.trim()) {
+          current.title = input.value.trim().slice(0, 60);
+          commitNotesList();
+        }
+        renderNotes();
+      };
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') finish(true);
+        else if (e.key === 'Escape') finish(false);
+      });
+      input.addEventListener('blur', () => finish(true));
+      activeBtn.replaceWith(input);
+      input.focus();
+      input.select();
+    });
+  }
+
+  if (deleteNoteBtn) {
+    deleteNoteBtn.addEventListener('click', () => {
+      const list = ensureNotesList();
+      if (list.length <= 1) return;
+      if (!noteDeleteArmed) {
+        noteDeleteArmed = true;
+        clearTimeout(noteDeleteTimer);
+        noteDeleteTimer = setTimeout(() => { noteDeleteArmed = false; renderNotes(); }, 3000);
+        renderNotes();
+        return;
+      }
+      clearTimeout(noteDeleteTimer);
+      noteDeleteArmed = false;
+      const id = activeNote().id;
+      state.notesList = list.filter(n => n.id !== id);
+      state.activeNoteId = state.notesList[0].id;
+      state.notes = state.notesList[0].content;
+      renderNotes();
+      commitNotesList();
     });
   }
 
@@ -534,14 +1064,45 @@
     });
   }
 
+  if (openNoteBtn) {
+    openNoteBtn.addEventListener('click', () => {
+      vscode.postMessage({ command: 'openNoteFromFile' });
+    });
+  }
+
+  if (saveNoteBtn) {
+    saveNoteBtn.addEventListener('click', () => {
+      const current = activeNote();
+      const content = notesArea ? notesArea.value : current.content;
+      vscode.postMessage({
+        command: 'saveNoteToFile',
+        title: current.title,
+        content
+      });
+    });
+  }
+
   if (clearNotesBtn) {
     clearNotesBtn.addEventListener('click', () => {
-      if (confirm('Clear the entire scratchpad?')) {
-        if (notesArea) {
-          notesArea.value = '';
-          notesArea.dispatchEvent(new Event('input'));
-        }
+      if (!notesArea) return;
+      if (!noteClearArmed) {
+        noteClearArmed = true;
+        clearNotesBtn.textContent = 'Clear?';
+        clearNotesBtn.classList.add('armed');
+        clearTimeout(noteClearTimer);
+        noteClearTimer = setTimeout(() => {
+          noteClearArmed = false;
+          clearNotesBtn.textContent = '✕ Clear';
+          clearNotesBtn.classList.remove('armed');
+        }, 3000);
+        return;
       }
+      clearTimeout(noteClearTimer);
+      noteClearArmed = false;
+      clearNotesBtn.textContent = '✕ Clear';
+      clearNotesBtn.classList.remove('armed');
+      notesArea.value = '';
+      notesArea.dispatchEvent(new Event('input'));
     });
   }
 
@@ -655,10 +1216,7 @@
           if (window.UnagiPet) window.UnagiPet.onState(state);
           renderSprint();
           renderTimer();
-          if (notesArea && notesArea.value !== state.notes) {
-            notesArea.value = state.notes || '';
-            updateNotesCounts();
-          }
+          renderNotes();
         }
         break;
 
@@ -698,6 +1256,7 @@
   if (window.UnagiCompanionPanel) window.UnagiCompanionPanel.init(vscode);
   renderSprint();
   renderTimer();
+  renderNotes();
   updateNotesCounts();
   vscode.postMessage({ command: 'ready' });
 })();
