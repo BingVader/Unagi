@@ -2,7 +2,9 @@
 
 > *"Unagi is a state of total awareness. Only by achieving true Unagi can you be prepared for any danger that may befall you."*
 
-<img width="1536" height="1024" alt="Kerala Unagi_ Code, Chai, and Cool Vibes" src="https://github.com/user-attachments/assets/9fb6588e-465d-40cd-9220-a09493c87cce" />
+<!-- <img width="1536" height="1024" alt="Kerala Unagi_ Code, Chai, and Cool Vibes" src="https://github.com/user-attachments/assets/9fb6588e-465d-40cd-9220-a09493c87cce" /> -->
+<img width="1536" height="1024" alt="image" src="https://github.com/user-attachments/assets/774881ef-394b-4575-86a1-6f32bf99d475" />
+
 
 
 **UNAGI** is a sleek, distraction-free productivity companion built directly into Visual Studio Code. It keeps you in a state of total awareness by tracking your active **Sprints**, **Task Checklists**, **Pending Reminders**, **Scratchpad Notes**, and **Deep Work Focus Timer** without leaving your editor.
@@ -68,6 +70,9 @@
 Open the **🐸 Companion** tab in the sidebar and pick how your companion moves (or set `unagi.companion.movement`). It applies to both the in-view and the desktop companion:
 - **Walk on floor**: walks left and right along the floor (the bottom of the view, or of your screen), like a character in a side-scrolling game. Pick it up and let go and it drops back to the floor. Alerts make it walk to the spot under whatever it is talking about.
 - **Roam everywhere**: wanders across the whole view or screen, up onto cards and tabs.
+
+<img width="1024" height="682" alt="image" src="https://github.com/user-attachments/assets/7254ac57-5a55-44ad-a589-03bc7f2d77b9" />
+
 
 #### 🎭 Characters
 Pick one in the **🐸 Companion** tab of the sidebar: a card grid that refits itself from a very narrow sidebar up to a wide editor tab, with a switch to show or hide the companion, a **Create one from a photo** button, and a ✕ on each of your own characters. (Or run `UNAGI: Choose Companion Character`.) It applies to both the in-view and the desktop companion, and each character speaks in its own words.
